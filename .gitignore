@@ -1,0 +1,6 @@
+venv/
+models/
+reports/
+__pycache__/
+*.zip
+*.csv
