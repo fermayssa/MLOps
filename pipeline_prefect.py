@@ -10,6 +10,7 @@ Lancement :
 """
 
 import argparse
+import os
 import subprocess  # nosec B404
 import sys
 
@@ -29,6 +30,8 @@ DATA_PATH = "diabetic_data.csv"
 MODEL_PATH = "models/discharge_model.joblib"
 # On ne cible que nos 3 fichiers (sinon flake8/bandit scannent le venv : tres long)
 PROJECT_FILES = ["model_pipeline.py", "main.py", "pipeline_prefect.py"]
+API_HOST = "0.0.0.0"  # nosec B104
+API_PORT = 8000
 
 
 def run_command(cmd, allow_failure=False):
@@ -125,6 +128,18 @@ def predict_task(model, data_path):
     return result
 
 
+@task(name="Lancer l'API FastAPI")
+def start_api_task(model_path, host, port):
+    """Demarre uvicorn (bloquant : Ctrl+C pour arreter l'API)."""
+    logger = get_run_logger()
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"{model_path} absent : lancer d'abord --flow train")
+    logger.info("API sur http://127.0.0.1:%s/docs (Ctrl+C pour arreter)", port)
+    cmd = [sys.executable, "-m", "uvicorn", "app:app", "--host", host]
+    cmd += ["--port", str(port)]
+    return subprocess.run(cmd, check=False).returncode  # nosec B603
+
+
 # ----------------------------- FLOWS -------------------------------------
 @flow(name="code")
 def code_flow():
@@ -170,16 +185,23 @@ def all_flow(data_path=DATA_PATH, model_path=MODEL_PATH, tune=False):
     predict_task(model, data_path)
 
 
+@flow(name="api")
+def api_flow(model_path=MODEL_PATH, host=API_HOST, port=API_PORT):
+    """Lancement de l'API FastAPI (/predict)."""
+    start_api_task(model_path, host, port)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pipeline Prefect")
     parser.add_argument(
         "--flow",
         required=True,
-        choices=["all", "train", "entrainement", "evaluate", "predict", "code"],
+        choices=["all", "train", "entrainement", "evaluate", "predict", "code", "api"],
     )
     parser.add_argument("--data", default=DATA_PATH)
     parser.add_argument("--model", default=MODEL_PATH)
     parser.add_argument("--tune", action="store_true")
+    parser.add_argument("--port", type=int, default=API_PORT)
     args = parser.parse_args()
 
     if args.flow == "code":
@@ -192,6 +214,8 @@ def main():
         predict_flow(args.data, args.model)
     elif args.flow == "all":
         all_flow(args.data, args.model, args.tune)
+    elif args.flow == "api":
+        api_flow(args.model, API_HOST, args.port)
 
 
 if __name__ == "__main__":
