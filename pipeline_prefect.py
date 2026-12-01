@@ -20,6 +20,7 @@ from prefect import flow, get_run_logger, task
 from model_pipeline import (
     evaluate_model,
     load_model,
+    mlflow_run,
     predict_patient,
     prepare_data,
     save_model,
@@ -32,6 +33,7 @@ MODEL_PATH = "models/discharge_model.joblib"
 PROJECT_FILES = ["model_pipeline.py", "main.py", "pipeline_prefect.py"]
 API_HOST = "0.0.0.0"  # nosec B104
 API_PORT = 8000
+MLFLOW_PORT = 5000
 
 
 def run_command(cmd, allow_failure=False):
@@ -140,6 +142,16 @@ def start_api_task(model_path, host, port):
     return subprocess.run(cmd, check=False).returncode  # nosec B603
 
 
+@task(name="Lancer l'interface MLflow")
+def start_mlflow_ui_task(host, port):
+    """Demarre mlflow ui (bloquant : Ctrl+C pour arreter)."""
+    logger = get_run_logger()
+    logger.info("MLflow UI sur http://127.0.0.1:%s (Ctrl+C pour arreter)", port)
+    cmd = [sys.executable, "-m", "mlflow", "ui", "--host", host, "--port", str(port)]
+    cmd += ["--backend-store-uri", "sqlite:///mlflow.db"]
+    return subprocess.run(cmd, check=False).returncode  # nosec B603
+
+
 # ----------------------------- FLOWS -------------------------------------
 @flow(name="code")
 def code_flow():
@@ -179,9 +191,11 @@ def all_flow(data_path=DATA_PATH, model_path=MODEL_PATH, tune=False):
     """Pipeline complet : code, donnees, entrainement, sauvegarde, evaluation."""
     code_flow()
     X_train, X_test, y_train, y_test, g_train = prepare_data_task(data_path)
-    model = train_model_task(X_train, y_train, g_train, tune)
-    save_model_task(model, model_path)
-    evaluate_model_task(model, X_test, y_test)
+    # Un seul run MLflow pour l'entrainement et l'evaluation
+    with mlflow_run("pipeline_all"):
+        model = train_model_task(X_train, y_train, g_train, tune)
+        save_model_task(model, model_path)
+        evaluate_model_task(model, X_test, y_test)
     predict_task(model, data_path)
 
 
@@ -191,12 +205,27 @@ def api_flow(model_path=MODEL_PATH, host=API_HOST, port=API_PORT):
     start_api_task(model_path, host, port)
 
 
+@flow(name="mlflow")
+def mlflow_flow(host=API_HOST, port=MLFLOW_PORT):
+    """Lancement de l'interface MLflow."""
+    start_mlflow_ui_task(host, port)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pipeline Prefect")
     parser.add_argument(
         "--flow",
         required=True,
-        choices=["all", "train", "entrainement", "evaluate", "predict", "code", "api"],
+        choices=[
+            "all",
+            "train",
+            "entrainement",
+            "evaluate",
+            "predict",
+            "code",
+            "api",
+            "mlflow",
+        ],
     )
     parser.add_argument("--data", default=DATA_PATH)
     parser.add_argument("--model", default=MODEL_PATH)
@@ -216,6 +245,8 @@ def main():
         all_flow(args.data, args.model, args.tune)
     elif args.flow == "api":
         api_flow(args.model, API_HOST, args.port)
+    elif args.flow == "mlflow":
+        mlflow_flow(API_HOST, MLFLOW_PORT)
 
 
 if __name__ == "__main__":

@@ -2,24 +2,30 @@
 model_pipeline.py
 Pipeline ML modulaire : prediction de la destination de sortie d'un patient diabetique
 (domicile = 1, autre = 0) avec LightGBM. Dataset : Diabetes 130-US Hospitals.
+Suivi des experiences et des modeles avec MLflow.
 """
 
+import json
 import os
 import warnings
+from contextlib import contextmanager
+from pathlib import Path
 
 import joblib
-import numpy as np
-import pandas as pd
-import json
 import matplotlib
 
-matplotlib.use("Agg")  # permet de sauvegarder les figures sans interface graphique
+matplotlib.use("Agg")  # figures sans interface graphique
 import matplotlib.pyplot as plt
-from sklearn.metrics import ConfusionMatrixDisplay, RocCurveDisplay
+import mlflow
+import mlflow.sklearn
+import numpy as np
+import pandas as pd
 from lightgbm import LGBMClassifier
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
+    ConfusionMatrixDisplay,
+    RocCurveDisplay,
     average_precision_score,
     classification_report,
     confusion_matrix,
@@ -36,6 +42,13 @@ warnings.filterwarnings("ignore")
 
 RANDOM_STATE = 42
 EXCLUDED_DISCHARGE_IDS = [11, 13, 14, 19, 20, 21]  # deces / hospice
+
+# ----------------------------- Configuration MLflow ----------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MLFLOW_TRACKING_URI = "sqlite:///" + os.path.join(BASE_DIR, "mlflow.db")
+MLFLOW_ARTIFACT_ROOT = Path(BASE_DIR, "mlruns").as_uri()
+MLFLOW_EXPERIMENT = "diabetes_discharge_destination"
+REGISTERED_MODEL_NAME = "diabetes_discharge_lgbm"
 
 DRUG_COLS = [
     "metformin",
@@ -62,6 +75,27 @@ DRUG_COLS = [
     "metformin-rosiglitazone",
     "metformin-pioglitazone",
 ]
+
+
+def setup_mlflow():
+    """Configure MLflow : backend SQLite, experience et dossier des artefacts."""
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+    if mlflow.get_experiment_by_name(MLFLOW_EXPERIMENT) is None:
+        mlflow.create_experiment(
+            MLFLOW_EXPERIMENT, artifact_location=MLFLOW_ARTIFACT_ROOT
+        )
+    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+
+
+@contextmanager
+def mlflow_run(run_name):
+    """Ouvre un run MLflow, ou reutilise le run deja actif (pipeline complet)."""
+    setup_mlflow()
+    if mlflow.active_run() is not None:
+        yield mlflow.active_run()
+    else:
+        with mlflow.start_run(run_name=run_name) as run:
+            yield run
 
 
 def icd_group(code):
@@ -190,44 +224,78 @@ def build_pipeline(X):
 
 def train_model(X_train, y_train, g_train=None, tune=False):
     """
-    Entraine le modele LightGBM.
+    Entraine le modele LightGBM et le suit avec MLflow (parametres + modele).
 
     Args:
         tune (bool): si True, optimise les hyperparametres (RandomizedSearchCV groupee).
     Returns:
         Pipeline entraine.
     """
-    pipe = build_pipeline(X_train)
-    if not tune:
-        return pipe.fit(X_train, y_train)
+    with mlflow_run("train"):
+        mlflow.log_params(
+            {
+                "model_type": "LightGBM",
+                "tune": tune,
+                "n_train": len(X_train),
+                "n_features": X_train.shape[1],
+                "split": "GroupShuffleSplit_by_patient",
+            }
+        )
+        pipe = build_pipeline(X_train)
+        if not tune:
+            model = pipe.fit(X_train, y_train)
+        else:
+            param_dist = {
+                "clf__n_estimators": [200, 400],
+                "clf__learning_rate": [0.02, 0.05, 0.1],
+                "clf__num_leaves": [15, 31, 63],
+                "clf__min_child_samples": [20, 50, 100],
+                "clf__subsample": [0.7, 0.9, 1.0],
+                "clf__colsample_bytree": [0.6, 0.8, 1.0],
+                "clf__reg_lambda": [0, 1, 5],
+            }
+            search = RandomizedSearchCV(
+                pipe,
+                param_dist,
+                n_iter=8,
+                scoring="roc_auc",
+                cv=GroupKFold(n_splits=3),
+                random_state=RANDOM_STATE,
+                n_jobs=-1,
+            )
+            search.fit(X_train, y_train, groups=g_train)
+            print("Meilleurs hyperparametres :", search.best_params_)
+            model = search.best_estimator_
+            mlflow.log_metric("cv_best_roc_auc", float(search.best_score_))
 
-    param_dist = {
-        "clf__n_estimators": [200, 400],
-        "clf__learning_rate": [0.02, 0.05, 0.1],
-        "clf__num_leaves": [15, 31, 63],
-        "clf__min_child_samples": [20, 50, 100],
-        "clf__subsample": [0.7, 0.9, 1.0],
-        "clf__colsample_bytree": [0.6, 0.8, 1.0],
-        "clf__reg_lambda": [0, 1, 5],
-    }
-    search = RandomizedSearchCV(
-        pipe,
-        param_dist,
-        n_iter=8,
-        scoring="roc_auc",
-        cv=GroupKFold(n_splits=3),
-        random_state=RANDOM_STATE,
-        n_jobs=-1,
-    )
-    search.fit(X_train, y_train, groups=g_train)
-    print("Meilleurs hyperparametres :", search.best_params_)
-    return search.best_estimator_
+        # Hyperparametres reels du classifieur LightGBM
+        clf_params = model.named_steps["clf"].get_params()
+        keep = [
+            "n_estimators",
+            "learning_rate",
+            "num_leaves",
+            "min_child_samples",
+            "subsample",
+            "colsample_bytree",
+            "reg_lambda",
+            "class_weight",
+        ]
+        mlflow.log_params({f"lgbm_{k}": clf_params[k] for k in keep})
+
+        # Enregistrement du modele (Model Registry)
+        mlflow.sklearn.log_model(
+            model,
+            name="model",
+            serialization_format="cloudpickle",
+            registered_model_name=REGISTERED_MODEL_NAME,
+        )
+    return model
 
 
 def evaluate_model(model, X_test, y_test, threshold=0.5, save_dir="reports"):
     """
-    Evalue le modele, affiche un resume lisible et sauvegarde les resultats
-    (metrics.json, confusion_matrix.png, roc_curve.png) dans save_dir.
+    Evalue le modele, affiche un resume lisible, sauvegarde les resultats
+    (metrics.json, confusion_matrix.png, roc_curve.png) et les envoie a MLflow.
     """
     proba = model.predict_proba(X_test)[:, 1]
     pred = (proba >= threshold).astype(int)
@@ -289,6 +357,12 @@ def evaluate_model(model, X_test, y_test, threshold=0.5, save_dir="reports"):
     plt.close(fig)
 
     print(f"  Fichiers sauvegardes dans le dossier : {save_dir}/\n")
+
+    # --- Suivi MLflow : metriques + artefacts ---
+    with mlflow_run("evaluate"):
+        mlflow.log_param("threshold", threshold)
+        mlflow.log_metrics({k: float(v) for k, v in metrics.items()})
+        mlflow.log_artifacts(save_dir, artifact_path="reports")
     return metrics
 
 

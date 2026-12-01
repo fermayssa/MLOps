@@ -17,6 +17,7 @@ import pandas as pd
 from model_pipeline import (
     evaluate_model,
     load_model,
+    mlflow_run,
     predict_patient,
     prepare_data,
     save_model,
@@ -72,17 +73,19 @@ def main():
         X_train, X_test, y_train, y_test, g_train = prepare_data(args.data)
         print(f"  Train : {X_train.shape[0]} lignes | Test : {X_test.shape[0]} lignes")
 
-        print("\n[2/6] Entrainement du modele")
-        model = train_model(X_train, y_train, g_train, tune=args.tune)
+        # Un seul run MLflow pour l'entrainement et l'evaluation
+        with mlflow_run("pipeline_all"):
+            print("\n[2/6] Entrainement du modele")
+            model = train_model(X_train, y_train, g_train, tune=args.tune)
 
-        print("\n[3/6] Sauvegarde du modele")
-        save_model(model, args.model)
+            print("\n[3/6] Sauvegarde du modele")
+            save_model(model, args.model)
 
-        print("\n[4/6] Chargement du modele depuis le disque")
-        model = load_model(args.model)
+            print("\n[4/6] Chargement du modele depuis le disque")
+            model = load_model(args.model)
 
-        print("\n[5/6] Evaluation")
-        evaluate_model(model, X_test, y_test)
+            print("\n[5/6] Evaluation")
+            evaluate_model(model, X_test, y_test)
 
         print("\n[6/6] Prediction sur 5 patients")
         sample = pd.read_csv(args.data, na_values=["?", "Unknown/Invalid"]).head(5)
