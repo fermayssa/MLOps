@@ -1,0 +1,12 @@
+cloudpickle==3.1.2
+fastapi==0.150.0
+joblib==1.6.0
+lightgbm==4.7.0
+matplotlib==3.11.2
+mlflow-skinny==3.18.0
+numpy==2.5.4
+pandas==3.1.1
+pydantic==2.14.3
+scikit-learn==1.9.1
+scipy==1.18.1
+uvicorn==0.54.0

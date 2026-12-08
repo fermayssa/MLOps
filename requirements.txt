@@ -11,3 +11,5 @@ bandit
 pytest
 fastapi
 uvicorn
+streamlit
+requests

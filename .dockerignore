@@ -1,0 +1,14 @@
+venv/
+.git/
+__pycache__/
+*.pyc
+.pytest_cache/
+mlruns/
+mlflow.db
+reports/
+tests/
+*.csv
+*.zip
+*.log
+Dockerfile
+.dockerignore

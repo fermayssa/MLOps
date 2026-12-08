@@ -34,6 +34,10 @@ PROJECT_FILES = ["model_pipeline.py", "main.py", "pipeline_prefect.py"]
 API_HOST = "0.0.0.0"  # nosec B104
 API_PORT = 8000
 MLFLOW_PORT = 5000
+# A personnaliser (ou via les variables d'environnement DOCKER_IMAGE / DOCKER_USER)
+DOCKER_IMAGE = os.getenv("DOCKER_IMAGE", "prenom_nom_classe_mlops")
+DOCKER_USER = os.getenv("DOCKER_USER", "votre_user_dockerhub")
+CONTAINER_NAME = "mlops-api"
 
 
 def run_command(cmd, allow_failure=False):
@@ -152,6 +156,31 @@ def start_mlflow_ui_task(host, port):
     return subprocess.run(cmd, check=False).returncode  # nosec B603
 
 
+@task(name="Docker : construire l'image")
+def docker_build_task(image, model_path):
+    """Construit l'image Docker de l'API (le modele doit exister)."""
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"{model_path} absent : lancer d'abord --flow train")
+    return run_command(["docker", "build", "-t", image, "."])
+
+
+@task(name="Docker : pousser l'image sur Docker Hub")
+def docker_push_task(image, hub_user):
+    """Tague l'image puis la pousse sur Docker Hub (docker login deja fait)."""
+    remote = f"{hub_user}/{image}:latest"
+    run_command(["docker", "tag", image, remote])
+    return run_command(["docker", "push", remote])
+
+
+@task(name="Docker : lancer le conteneur")
+def docker_run_task(image, port):
+    """Relance le conteneur de l'API sur le port indique."""
+    run_command(["docker", "rm", "-f", CONTAINER_NAME], allow_failure=True)
+    cmd = ["docker", "run", "-d", "--name", CONTAINER_NAME]
+    cmd += ["-p", f"{port}:8000", image]
+    return run_command(cmd)
+
+
 # ----------------------------- FLOWS -------------------------------------
 @flow(name="code")
 def code_flow():
@@ -211,12 +240,28 @@ def mlflow_flow(host=API_HOST, port=MLFLOW_PORT):
     start_mlflow_ui_task(host, port)
 
 
+@flow(name="cd")
+def cd_flow(
+    image=DOCKER_IMAGE,
+    hub_user=DOCKER_USER,
+    model_path=MODEL_PATH,
+    port=API_PORT,
+    push=True,
+):
+    """CD : construction de l'image, lancement du conteneur, publication."""
+    docker_build_task(image, model_path)
+    docker_run_task(image, port)
+    if push:
+        docker_push_task(image, hub_user)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pipeline Prefect")
     parser.add_argument(
         "--flow",
         required=True,
         choices=[
+            "cd",
             "all",
             "train",
             "entrainement",
@@ -231,6 +276,9 @@ def main():
     parser.add_argument("--model", default=MODEL_PATH)
     parser.add_argument("--tune", action="store_true")
     parser.add_argument("--port", type=int, default=API_PORT)
+    parser.add_argument("--image", default=DOCKER_IMAGE)
+    parser.add_argument("--hub-user", default=DOCKER_USER)
+    parser.add_argument("--no-push", action="store_true")
     args = parser.parse_args()
 
     if args.flow == "code":
@@ -247,6 +295,8 @@ def main():
         api_flow(args.model, API_HOST, args.port)
     elif args.flow == "mlflow":
         mlflow_flow(API_HOST, MLFLOW_PORT)
+    elif args.flow == "cd":
+        cd_flow(args.image, args.hub_user, args.model, args.port, not args.no_push)
 
 
 if __name__ == "__main__":
